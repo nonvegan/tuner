@@ -1,0 +1,130 @@
+# Pushing a version tag (e.g. `npm version patch && git push --follow-tags`)
+# tests, builds and uploads a release archive to GitHub Releases, then deploys
+# that same archive to Cloudflare (see the deploy job).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+# One release at a time, in push order, so an older deploy can never finish after a newer one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # dependencies' install scripts run here, so no write access
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Check the tag matches package.json
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json version $version"
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build # includes the type check
+
+      - name: Package
+        id: pack
+        run: |
+          name="tuner-$GITHUB_REF_NAME"
+          mkdir -p "out/$name"
+          cp -r dist server.mjs package.json README.md LICENSE "out/$name/"
+          # Reproducible archive: fixed order, owner and timestamps (the tagged commit's time).
+          epoch="$(git log -1 --format=%ct)"
+          tar -C out --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" \
+            | gzip -n -9 > "out/$name.tgz"
+          (cd out && sha256sum "$name.tgz" > SHA256SUMS)
+          cat out/SHA256SUMS
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            out/*.tgz
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release; this job runs no project code
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ needs.build.outputs.name }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac # v1.2.0-rc.1
+          gh release create "$GITHUB_REF_NAME" out/"$NAME".tgz out/SHA256SUMS \
+            --verify-tag --generate-notes --title "Tuner $GITHUB_REF_NAME" "${flags[@]}"
+
+  # Publishes the released archive to Cloudflare. Runs when the repo variable
+  # CLOUDFLARE_DEPLOY is "true" (with secrets CLOUDFLARE_API_TOKEN and
+  # CLOUDFLARE_ACCOUNT_ID set); skips pre-releases. Forks never deploy.
+  deploy:
+    needs: [build, release]
+    if: vars.CLOUDFLARE_DEPLOY == 'true' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (for wrangler.jsonc)
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+
+      - name: Unpack the released build
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          tar -xzf "out/$NAME.tgz" -C out
+          rm -rf dist && mv "out/$NAME/dist" dist
+          test -f dist/_headers
+
+      # Run logs are public on a public repo. Secrets are masked in them, and the
+      # site's address is blanked from wrangler's output.
+      - name: Deploy to Cloudflare
+        shell: bash # pipefail: a failed deploy still fails the step
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: npx --yes wrangler@4.169.1 deploy 2>&1 | sed -E 's#https://[^ ]*\.workers\.dev#https://<hidden>.workers.dev#g'

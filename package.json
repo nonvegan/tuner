@@ -1,0 +1,43 @@
+{
+  "name": "tuner",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Tuner: a fast, private IPTV player for the browser. M3U playlists, Xtream Codes, live HLS and MPEG-TS, with an optional locked-down stream proxy.",
+  "keywords": [
+    "iptv",
+    "iptv-player",
+    "m3u",
+    "m3u8",
+    "xtream-codes",
+    "hls",
+    "mpeg-ts",
+    "video-player",
+    "live-tv",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nonvegan/tuner.git"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server.mjs",
+    "serve": "npm run build && node server.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --test \"test/*.test.*\""
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "hls.js": "^1.7.4",
+    "mpegts.js": "^1.8.2"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}

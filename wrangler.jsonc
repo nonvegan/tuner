@@ -1,0 +1,10 @@
+// Cloudflare Workers config: serves dist/ as a static site (no proxy, so Tuner runs
+// in direct mode). Protect it with Cloudflare Access; see "Cloudflare" in README.md.
+{
+  "name": "tuner",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./dist" },
+  "workers_dev": true,
+  // Per-version preview addresses would be extra public copies outside your Access policy.
+  "preview_urls": false
+}
