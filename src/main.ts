@@ -17,7 +17,7 @@ const ROW_H = 58;
 const MAX_FILE = 200 * 1024 * 1024;
 const SAMPLE = { name: 'iptv-org (public)', url: 'https://iptv-org.github.io/iptv/index.m3u' };
 
-const prefs: Prefs = { proxy: true, logos: true, volume: 1, muted: false, theater: false, hideHttp: false, ...store.getJSON<Partial<Prefs>>('prefs', {}) };
+const prefs: Prefs = { proxy: true, logos: false, volume: 1, muted: false, theater: false, hideHttp: false, ...store.getJSON<Partial<Prefs>>('prefs', {}) };
 const savePrefs = () => store.setJSON('prefs', prefs);
 
 // Plain-http hosts that turned out to serve the same streams over https, so they play here after all.
@@ -458,6 +458,27 @@ function syncVolume(): void {
   el.btnMute.setAttribute('aria-label', v === 0 ? 'Unmute' : 'Mute');
 }
 
+/* ---------------- Channel logos ---------------- */
+
+// Logos load straight from the playlist's image servers, which see your IP address, so they're
+// off until you turn them on. One setting, with a switch in Settings and in each add-playlist form.
+const logoSwitches: HTMLInputElement[] = [];
+
+function logoSwitch(input: HTMLInputElement): HTMLInputElement {
+  input.checked = prefs.logos;
+  input.addEventListener('change', () => setLogos(input.checked));
+  logoSwitches.push(input);
+  return input;
+}
+
+function setLogos(on: boolean): void {
+  prefs.logos = on;
+  savePrefs();
+  for (const s of logoSwitches) s.checked = on;
+  list.refresh();
+  renderNow();
+}
+
 /* ---------------- Add-playlist form ---------------- */
 
 function buildAddForm(host: HTMLElement, onDone: () => void): void {
@@ -477,6 +498,12 @@ function buildAddForm(host: HTMLElement, onDone: () => void): void {
   const user = h('input', { class: 'input', type: 'text', autocomplete: 'username', spellcheck: 'false' });
   const pass = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
   const output = h('select', { class: 'select' }, h('option', { value: 'm3u8', text: 'HLS (recommended)' }), h('option', { value: 'ts', text: 'MPEG-TS' }));
+  const logosHint = `logos-hint-${uid()}`;
+  const logos = logoSwitch(h('input', { type: 'checkbox', 'aria-describedby': logosHint }));
+  const logosRow = h('label', { class: 'form-switch' },
+    h('span', {}, h('span', { class: 'form-switch-name', text: 'Load channel logos' }),
+      h('span', { class: 'form-hint', id: logosHint, text: "Fetched from the playlist's image servers, which see your IP address. Applies to all playlists." })),
+    h('span', { class: 'switch' }, logos, h('span', {})));
 
   const panes: Record<Tab, HTMLElement> = {
     url: h('div', { class: 'fields' }, field('Playlist URL', url)),
@@ -492,7 +519,7 @@ function buildAddForm(host: HTMLElement, onDone: () => void): void {
   const submit = h('button', { class: 'btn-primary', type: 'submit' }, label);
   const sample = h('button', { class: 'link', type: 'button', text: 'Try free public channels' });
   const form = h('form', { novalidate: true }, tabs, panes.url, panes.file, panes.xtream,
-    h('div', { class: 'fields mt' }, field('Name', name)), err, h('div', { class: 'form-foot' }, sample, submit));
+    h('div', { class: 'fields mt' }, field('Name', name), logosRow), err, h('div', { class: 'form-foot' }, sample, submit));
   host.replaceChildren(form);
 
   const setTab = (t: Tab) => {
@@ -579,6 +606,7 @@ function buildAddForm(host: HTMLElement, onDone: () => void): void {
       await store.savePlaylist(meta, channels);
       S.playlists.push(meta);
       form.reset();
+      logos.checked = prefs.logos;
       file = null;
       resetDrop();
       name.placeholder = 'Optional';
@@ -831,12 +859,6 @@ el.prefProxy.addEventListener('change', () => {
   applyView(false);
   if (S.playing && player.source) play(S.playing);
 });
-el.prefLogos.addEventListener('change', () => {
-  prefs.logos = el.prefLogos.checked;
-  savePrefs();
-  list.refresh();
-  renderNow();
-});
 el.eraseAll.addEventListener('click', () => armed(el.eraseAll, () => {
   player.stop();
   void store.eraseAll().then(() => location.reload());
@@ -895,7 +917,7 @@ if ('mediaSession' in navigator) {
 
 async function boot(): Promise<void> {
   el.app.classList.toggle('theater', prefs.theater);
-  el.prefLogos.checked = prefs.logos;
+  logoSwitch(el.prefLogos);
   el.btnPip.hidden = !document.pictureInPictureEnabled;
   v.volume = Math.min(1, Math.max(0, prefs.volume));
   v.muted = prefs.muted;

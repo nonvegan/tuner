@@ -118,7 +118,8 @@ Playlists come from strangers on the internet, so Tuner treats everything in the
   IPs. Without the proxy, the player refuses local-looking addresses: private IPs, `localhost`, and `.local`/`.lan` names.
 - Files that aren't playlists are recognized from their first bytes. A video pasted as a playlist becomes one channel
   instead of thousands of junk ones, and other binary files are refused.
-- `Referrer-Policy: no-referrer` everywhere. Logos can be turned off, since they load from third-party servers.
+- `Referrer-Policy: no-referrer` everywhere. Channel logos load from third-party servers that see your IP address, so
+  they're off by default. Turn them on when adding a playlist or in settings.
 - Playlists, favorites and Xtream logins stay in this browser (IndexedDB and localStorage). **Erase all data** in
   settings removes them.
 
