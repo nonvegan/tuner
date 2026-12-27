@@ -3,7 +3,7 @@ import './styles.css';
 import { parseM3U, safeHttpUrl, singleStream, sniffHead, SNIFF_BYTES, textEncoding, type Channel } from './m3u.ts';
 import * as store from './store.ts';
 import type { PlaylistMeta, Prefs, Source } from './store.ts';
-import { detectProxy, fetchText, httpBlocked, httpsVersion, looksLocal, normalizeServer, proxyAvailable, xtreamUrl } from './net.ts';
+import { detectProxy, fetchText, httpBlocked, httpsVersion, looksLocal, normalizeServer, proxyAvailable, proxyLocked, xtreamUrl } from './net.ts';
 import { Player, type Status, type StreamInfo } from './player.ts';
 import { VirtualList } from './vlist.ts';
 import { $, clock, fmt, h, icon, plural, setIcon, setLogo, timeAgo, toast, uid } from './dom.ts';
@@ -58,6 +58,8 @@ const el = {
   welcome: $('welcome'), welcomeForm: $('welcomeForm'),
   settings: $<HTMLDialogElement>('settings'), help: $<HTMLDialogElement>('help'), playlistList: $('playlistList'),
   showAdd: $('showAdd'), settingsForm: $('settingsForm'), prefProxy: $<HTMLInputElement>('prefProxy'),
+  unlock: $<HTMLDialogElement>('unlock'), unlockForm: $('unlockForm'), unlockKey: $<HTMLInputElement>('unlockKey'),
+  unlockError: $('unlockError'), unlockBtn: $<HTMLButtonElement>('unlockBtn'),
   proxyDesc: $('proxyDesc'), prefLogos: $<HTMLInputElement>('prefLogos'), eraseAll: $('eraseAll'),
 };
 
@@ -726,7 +728,34 @@ function renderProxySetting(): void {
   el.prefProxy.checked = prefs.proxy && ok;
   el.prefProxy.disabled = !ok;
   el.proxyDesc.replaceChildren(h('span', { class: `dot ${ok ? 'ok' : ''}` }),
-    ...(ok ? ['Running. Most IPTV providers need it for browser playback.'] : ['Not available on this site. Run Tuner on your computer with ', h('code', { text: 'npm run serve' }), ' to use it.']));
+    ...(ok ? ['Running. Most IPTV providers need it for browser playback.']
+    : proxyLocked() ? ['Locked. ', h('button', { class: 'link', type: 'button', text: 'Enter the access key', onclick: openUnlock })] : ['Not available on this site. Run Tuner on your computer with ', h('code', { text: 'npm run serve' }), ' to use it.']));
+}
+
+function openUnlock(): void {
+  el.unlockError.hidden = true;
+  el.unlock.showModal();
+  el.unlockKey.focus();
+}
+
+async function unlock(): Promise<void> {
+  const key = el.unlockKey.value.trim();
+  if (!key) return;
+  el.unlockBtn.disabled = true;
+  const state = await detectProxy(key);
+  el.unlockBtn.disabled = false;
+  if (state !== 'ready') {
+    el.unlockError.textContent = state === 'locked' ? "That key isn't right." : state === 'throttled' ? 'Too many wrong keys. Try again in a minute.' : "Tuner's server isn't responding.";
+    el.unlockError.hidden = false;
+    return;
+  }
+  store.setJSON('key', key);
+  el.unlockKey.value = '';
+  el.unlock.close();
+  renderProxySetting();
+  recountHttp(); // plain-http channels play through the proxy
+  applyView(false);
+  toast('Proxy unlocked on this device');
 }
 
 function openSettings(): void {
@@ -866,7 +895,8 @@ el.eraseAll.addEventListener('click', () => armed(el.eraseAll, () => {
   store.eraseAll().then(() => location.reload(), () => toast("Couldn't erase the data. Try clearing this site's data in your browser.", 'err'));
 }));
 store.onErased(() => location.reload());
-for (const d of [el.settings, el.help]) {
+el.unlockForm.addEventListener('submit', (e) => { e.preventDefault(); void unlock(); });
+for (const d of [el.settings, el.help, el.unlock]) {
   d.addEventListener('click', (e) => {
     if (e.target === d || (e.target as Element).closest('[data-close]')) d.close();
   });
@@ -926,12 +956,13 @@ async function boot(): Promise<void> {
   v.muted = prefs.muted;
   syncVolume();
   buildAddForm(el.settingsForm, () => el.settings.close());
-  const [, metas] = await Promise.all([detectProxy(), store.listPlaylists().catch(() => [] as PlaylistMeta[])]);
+  const [proxy, metas] = await Promise.all([detectProxy(store.getJSON<string>('key', '')), store.listPlaylists().catch(() => [] as PlaylistMeta[])]);
   S.playlists = metas;
   renderProxySetting();
   renderNow();
-  if (!metas.length) { renderSidebar(); renderListMeta(); showWelcome(); return; }
-  await activate(metas.find((m) => m.id === prefs.activeId)?.id ?? metas[0].id);
+  if (metas.length) await activate(metas.find((m) => m.id === prefs.activeId)?.id ?? metas[0].id);
+  else { renderSidebar(); renderListMeta(); showWelcome(); }
+  if (proxy === 'locked' || proxy === 'throttled') openUnlock();
 }
 
 boot().catch((e: unknown) => toast(e instanceof Error ? e.message : 'Something went wrong while starting.', 'err'));

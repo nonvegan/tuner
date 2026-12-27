@@ -163,6 +163,21 @@
       </div>
     </dialog>
 
+    <dialog id="unlock" class="sheet narrow" aria-labelledby="unlockTitle">
+      <div class="dlg-head">
+        <h2 id="unlockTitle">Access key</h2>
+        <button class="ghost" type="button" data-close aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="dlg-body">
+        <form class="fields" id="unlockForm" novalidate>
+          <div class="setting-desc">Most channels need Tuner's proxy, and this device needs a key to use it. The key is shown where the server was started.</div>
+          <label class="field"><span>Access key</span><input class="input" id="unlockKey" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" /></label>
+          <div class="form-error" id="unlockError" role="alert" hidden></div>
+          <button class="btn-primary" type="submit" id="unlockBtn">Unlock</button>
+        </form>
+      </div>
+    </dialog>
+
     <dialog id="help" class="sheet narrow" aria-labelledby="helpTitle">
       <div class="dlg-head">
         <h2 id="helpTitle">Keyboard shortcuts</h2>

@@ -5,22 +5,35 @@ import type { Source } from './store.ts';
 
 const MAX_PLAYLIST_BYTES = 200 * 1024 * 1024;
 let token: string | null = null;
+let locked = false;
+
+/** locked: the server wants its access key first. throttled: too many wrong keys, so wait a minute. */
+export type ProxyState = 'none' | 'locked' | 'throttled' | 'ready';
 
 /** The proxy only exists when the page is served by server.mjs or `npm run dev`. */
-export async function detectProxy(): Promise<boolean> {
+export async function detectProxy(key = ''): Promise<ProxyState> {
+  const usable = key !== '' && !/[^\x20-\x7e]/.test(key); // anything else can't be sent in a header, or be right
   try {
-    const r = await fetch('/api/config', { cache: 'no-store', credentials: 'omit' });
-    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('json')) return false;
+    const r = await fetch('/api/config', { headers: usable ? { 'x-tuner-key': key } : {}, cache: 'no-store', credentials: 'omit' });
+    if (!(r.headers.get('content-type') ?? '').includes('json')) return 'none';
     const j: unknown = await r.json();
-    if (j && typeof j === 'object' && 'token' in j && typeof j.token === 'string') {
+    if (!j || typeof j !== 'object') return 'none';
+    if (r.ok && 'token' in j && typeof j.token === 'string') {
       token = j.token;
-      return true;
+      locked = false;
+      return 'ready';
+    }
+    if ('locked' in j && j.locked === true) {
+      locked = true;
+      return r.status === 429 ? 'throttled' : 'locked';
     }
   } catch { /* static hosting: no proxy */ }
-  return false;
+  return 'none';
 }
 
 export const proxyAvailable = () => token !== null;
+/** There is a proxy, but this device hasn't given its access key. */
+export const proxyLocked = () => locked;
 
 /**
  * A signed proxy URL for exactly these parameters, minted by the server. The
@@ -163,6 +176,7 @@ export async function fetchText(url: string, useProxy: boolean, onProgress?: (by
     }
     throw new Error(token
       ? 'The server blocks browser requests. Turn on the local proxy in settings.'
+      : locked ? 'The server blocks browser requests. Enter the access key in settings to use the proxy.'
       : 'The server blocks browser requests (CORS). Run Tuner with its proxy (npm run serve) to get around it.');
   }
   if (!res.ok) {

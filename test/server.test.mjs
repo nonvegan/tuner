@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp, rewritePlaylist, classify, clientAllowed, destinationAllowed, refusal, safeType, proxyPath } from '../server.mjs';
 
+delete process.env.TUNER_KEY; // your own setting must not change what's tested
 let upstream, server, app, U, P;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const ownAddress = Object.values(networkInterfaces()).flat().find((i) => !i.internal && (i.family === 'IPv4' || i.family === 4))?.address;
@@ -95,6 +96,33 @@ test('rejects DNS-rebinding Host headers, allows localhost and IP literals', asy
   assert.equal((await raw('/api/config', { host: `127.0.0.1.nip.io:${P}` })).status, 403);
   assert.equal((await raw('/api/config', { host: `localhost:${P}` })).status, 200);
   assert.equal((await raw('/api/config', { host: `[::1]:${P}` })).status, 200);
+});
+
+test('an exposed server gives the secret only to devices with the access key', async () => {
+  assert.equal(app.key, '', 'not needed when only this machine can connect');
+  const exposed = createApp({ exposed: true });
+  assert.match(exposed.key, /^[a-z2-9]{4}-[a-z2-9]{4}$/);
+  assert.notEqual(exposed.key, createApp({ exposed: true }).key);
+  const s = http.createServer((req, res) => exposed.handle(req, res, { staticFiles: false }));
+  const port = await listen(s);
+  const ask = (key) => raw('/api/config', key === undefined ? {} : { 'x-tuner-key': key }, 'GET', port);
+  try {
+    const none = await ask();
+    assert.equal(none.status, 401);
+    assert.deepEqual(JSON.parse(none.body), { proxy: true, locked: true });
+    assert.ok(!(await ask('wrong-key')).body.includes(exposed.token));
+    assert.equal(JSON.parse((await ask(exposed.key)).body).token, exposed.token);
+    assert.equal((await ask(` ${exposed.key.toUpperCase().replace('-', ' ')}`)).status, 200, 'case, spaces and dashes are forgiven');
+    for (let i = 0; i < 9; i++) assert.equal((await ask(`guess-${i}`)).status, 401);
+    const limited = await ask(exposed.key);
+    assert.equal(limited.status, 429, 'after 10 wrong keys even the right one has to wait');
+    assert.ok(!limited.body.includes(exposed.token));
+  } finally { s.close(); }
+});
+
+test('TUNER_KEY is used when set, and too-weak keys are refused', () => {
+  assert.equal(createApp({ exposed: true, key: 'my own key 1' }).key, 'my own key 1');
+  for (const key of ['short', 'a - b - c - d', 'contraseña-larga']) assert.throws(() => createApp({ key }), /at least 8/, key);
 });
 
 test('proxy URLs are signed for exactly their parameters', async () => {
@@ -451,19 +479,21 @@ test('the command line: symlinked folders, --name=value, and clear errors', asyn
   const link = join(dir, 'app');
   symlinkSync(join(SERVER, '..'), link, 'junction');
   try {
-    const [linked, equals, busy, typo, port] = await Promise.all([
+    const [linked, equals, busy, typo, port, weak] = await Promise.all([
       start(join(link, 'server.mjs'), ['--port', '0']),
       start(SERVER, ['--port=0', '--host=127.0.0.1'], { HOST: '0.0.0.0' }),
       start(SERVER, ['--port', String(P)]),
       start(SERVER, ['--hots', '127.0.0.1']),
       start(SERVER, ['--port', 'abc']),
+      start(SERVER, ['--port', '0'], { TUNER_KEY: 'short' }),
     ]);
     assert.match(linked.out, /^Tuner running at/);
     assert.match(equals.out, /^Tuner running at http:\/\/127\.0\.0\.1:0$/, '--host= wins over HOST');
     assert.match(busy.out, /^Port \d+ is already in use/);
     assert.match(typo.out, /--hots/);
     assert.match(port.out, /^The port must be a number/);
-    assert.deepEqual([busy.code, typo.code, port.code], [1, 1, 1]);
+    assert.match(weak.out, /^TUNER_KEY must be at least 8/);
+    assert.deepEqual([busy.code, typo.code, port.code, weak.code], [1, 1, 1, 1]);
   } finally { rmSync(dir, { recursive: true }); }
 });
 

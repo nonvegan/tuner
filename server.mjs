@@ -4,7 +4,8 @@
 //
 // Who may use it:
 //  - binds 127.0.0.1 by default; when bound wider ("exposed"), only clients
-//    from private networks (LAN, VPN, loopback) are served
+//    from private networks (LAN, VPN, loopback) are served, and the proxy also
+//    needs an access key: TUNER_KEY, or a random one printed at startup
 //  - Host header must be localhost or an IP literal (blocks DNS rebinding)
 //  - cross-site browser requests rejected (Sec-Fetch-Site)
 //  - every /proxy URL is signed (HMAC with a random per-run secret) for exactly
@@ -34,7 +35,7 @@ import https from 'node:https';
 import dns from 'node:dns';
 import zlib from 'node:zlib';
 import { pipeline, Readable } from 'node:stream';
-import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
+import { randomBytes, randomInt, timingSafeEqual, createHmac } from 'node:crypto';
 import { createReadStream, realpathSync, statSync } from 'node:fs';
 import { join, relative, isAbsolute, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,6 +118,14 @@ export function proxyPath(key, p) {
   q.set('sig', mac(key, p));
   return `/proxy?${q}`;
 }
+
+/* ---------------- Access key ---------------- */
+
+const KEY_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789'; // no 0/o or 1/i/l: it gets typed on TVs
+const KEY_MIN = 8;
+const KEY_TRIES = 10; // wrong keys allowed per address per minute
+const newKey = () => Array.from({ length: 8 }, () => KEY_CHARS[randomInt(KEY_CHARS.length)]).join('').replace(/^.{4}/, '$&-');
+const normKey = (k) => String(k).toLowerCase().replace(/[\s-]/g, '');
 
 /* ---------------- Network policy ---------------- */
 
@@ -352,7 +361,29 @@ export function rewritePlaylist(text, baseUrl, proxify) {
 
 // kind (address classifier) is injectable so tests can stand a loopback address in for "the internet",
 // and idleMs so they don't have to wait for a real timeout.
-export function createApp({ distDir, exposed = false, token = randomBytes(24).toString('base64url'), kind = classify, idleMs = BODY_IDLE_MS } = {}) {
+// key: what a page must send to get the signing secret. Always set when exposed; empty means not needed.
+export function createApp({
+  distDir, exposed = false, token = randomBytes(24).toString('base64url'), kind = classify, idleMs = BODY_IDLE_MS,
+  key = process.env.TUNER_KEY || (exposed ? newKey() : ''),
+} = {}) {
+  if (key && (normKey(key).length < KEY_MIN || /[^\x20-\x7e]/.test(key))) {
+    throw new Error(`TUNER_KEY must be at least ${KEY_MIN} plain letters, digits or symbols (spaces and dashes don't count).`);
+  }
+  let tries = { at: 0, by: new Map() };
+  /** 200 if the request may have the secret, 401 if it needs the right key, 429 after too many wrong ones. */
+  function keyStatus(req) {
+    if (!key) return 200;
+    const given = req.headers['x-tuner-key'];
+    if (!given) return 401;
+    if (Date.now() - tries.at > 60_000) tries = { at: Date.now(), by: new Map() };
+    const from = req.socket.remoteAddress;
+    const wrong = tries.by.get(from) ?? 0;
+    if (wrong >= KEY_TRIES) return 429;
+    const digest = (k) => createHmac('sha256', token).update(normKey(k)).digest(); // equal lengths to compare
+    if (timingSafeEqual(digest(given), digest(key))) return 200;
+    tries.by.set(from, wrong + 1);
+    return 401;
+  }
   const tokenBuf = Buffer.from(token);
   const tokenOk = (t) => {
     const b = Buffer.from(String(t ?? ''));
@@ -520,7 +551,8 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
     if (isApi && crossSite(req)) { send(res, 403, 'cross-site request blocked'); return true; }
 
     if (url.pathname === '/api/config') {
-      send(res, 200, JSON.stringify({ proxy: true, token }), 'application/json');
+      const status = keyStatus(req);
+      send(res, status, JSON.stringify(status === 200 ? { proxy: true, token } : { proxy: true, locked: true }), 'application/json');
     } else if (url.pathname === '/api/sign') {
       mint(req, res, url.searchParams);
     } else if (url.pathname === '/proxy') {
@@ -533,7 +565,7 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
     return true;
   }
 
-  return { handle, token };
+  return { handle, token, key };
 }
 
 export const isLoopbackHost = (host) => {
@@ -553,13 +585,15 @@ if (process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(impo
   if (!Number.isInteger(port) || port < 0 || port > 65535) fail('The port must be a number from 0 to 65535.');
   const exposed = !isLoopbackHost(host);
   const distDir = join(dirname(fileURLToPath(import.meta.url)), 'dist');
-  const app = createApp({ distDir, exposed });
+  let app;
+  try { app = createApp({ distDir, exposed }); } catch (e) { fail(e.message); }
   const server = http.createServer((req, res) => app.handle(req, res));
   server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `Port ${port} is already in use. Is Tuner already running? Otherwise pick another with --port.` : e.message));
   server.listen(port, host, () => {
     console.log(`Tuner running at http://${host.includes(':') ? `[${host}]` : host}:${port}`);
+    if (app.key) console.log(process.env.TUNER_KEY ? 'Access key: the one set in TUNER_KEY' : `Access key: ${app.key} (new at every start; set TUNER_KEY to choose your own)`);
     if (exposed) {
-      console.warn('Exposed beyond localhost: devices on your private network can use the player and its proxy.');
+      console.warn('Exposed beyond localhost: devices on your private network can open the player, and use its proxy with the access key.');
       console.warn("Public-internet clients are refused, and the proxy won't reach services on this machine.");
     }
   });

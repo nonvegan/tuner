@@ -72,13 +72,17 @@ play, and tries the `https://` version of an address first when it might exist.
 HOST=0.0.0.0 npm run serve
 ```
 
-Then open `http://<this computer's IP>:8917` on the other device. In this mode the server only answers devices on
-private networks (your home network, Tailscale and other VPN ranges), and it refuses to reach this computer's own
-services, whether by `localhost` or by its network address. Don't put it behind a public reverse proxy: every
-request would then look like it came from this computer.
+Then open `http://<this computer's IP>:8917` on the other device and enter the access key the server printed when it
+started. Each device remembers it. The key is new at every start, so to keep the same one, choose your own (8 characters
+or more): `TUNER_KEY=<your key> HOST=0.0.0.0 npm run serve`.
 
-Server options: `--port 8917` and `--host 127.0.0.1` (or `PORT` and `HOST`), and `TUNER_UA` to change the default
-User-Agent sent to providers.
+In this mode the server only answers devices on private networks (your home network, Tailscale and other VPN ranges),
+and it refuses to reach this computer's own services, whether by `localhost` or by its network address. The key travels
+over plain `http`, so it keeps out other devices, not someone who can read your network's traffic. Don't put it behind a
+public reverse proxy: every request would then look like it came from this computer.
+
+Server options: `--port 8917` and `--host 127.0.0.1` (or `PORT` and `HOST`), `TUNER_KEY` to set the access key, and
+`TUNER_UA` to change the default User-Agent sent to providers.
 
 ## Screenshots
 
@@ -124,7 +128,8 @@ Playlists come from strangers on the internet, so Tuner treats everything in the
   settings removes them.
 
 **The server and proxy** (`server.mjs`, no dependencies)
-- Listens on `127.0.0.1` only by default. When bound wider, it serves private-network clients only.
+- Listens on `127.0.0.1` only by default. When bound wider, it serves private-network clients only, and the proxy needs
+  an access key. Wrong keys are limited to 10 a minute per device.
 - Rejects any `Host` header that isn't `localhost` or an IP address, which blocks DNS-rebinding attacks.
 - Rejects cross-site browser requests (`Sec-Fetch-Site`), so other websites can't use it through your browser.
 - Every `/proxy` address is signed (HMAC with a random per-run secret) for exactly one URL and its options. The page

@@ -13,6 +13,7 @@ const exposedHost = (host: unknown) => host === true || (typeof host === 'string
 function tunerProxy(): Plugin {
   const mount = (middlewares: Middlewares, exposed: boolean) => {
     const app = createApp({ exposed });
+    if (app.key) console.log(`Access key: ${process.env.TUNER_KEY ? 'the one set in TUNER_KEY' : app.key}`);
     middlewares.use((req, res, next) => {
       if (!app.handle(req, res, { staticFiles: false })) next();
     });

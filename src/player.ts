@@ -4,7 +4,7 @@
 
 import type Hls from 'hls.js';
 import type Mpegts from 'mpegts.js';
-import { HTTP_HELP, httpsVersion, isProxyUrl, looksLocal, proxied, proxyAvailable } from './net.ts';
+import { HTTP_HELP, httpsVersion, isProxyUrl, looksLocal, proxied, proxyAvailable, proxyLocked } from './net.ts';
 
 export type Engine = 'hls' | 'mpegts' | 'native';
 
@@ -111,6 +111,7 @@ function explain(kind: FailKind, code: number | undefined, src: PlaySource, refu
   if (kind === 'network') {
     if (src.proxied) return { title: "Can't reach this stream", detail: "The stream server didn't respond. The channel may be offline." };
     if (location.protocol === 'https:' && src.url.startsWith('http:')) return plainHttp(false);
+    if (proxyLocked()) return { title: "Can't play directly", detail: 'This provider blocks in-browser playback. Enter the access key in settings to use the proxy.' };
     return proxyAvailable()
       ? { title: "Can't play directly", detail: 'This provider blocks in-browser playback. Turn on the local proxy in settings.' }
       : { title: "Can't play directly", detail: 'This provider blocks in-browser playback (CORS). Run Tuner with its proxy (npm run serve) to get around it.' };
