@@ -39,6 +39,11 @@ export interface StreamInfo {
 
 type FailKind = 'network' | 'media' | 'unsupported';
 
+/** How long a live MPEG-TS stream may stay silent before reconnecting. */
+const STALL_MS = 20_000;
+/** A live stream arrives as it plays. This much unplayed video (seconds) when it ends means it was a recording. */
+const RECORDING_AHEAD = 15;
+
 const FILE_EXT = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'ogv', 'mp3', 'aac', 'm4a', 'ogg', 'opus']);
 
 function ext(url: string): string {
@@ -135,12 +140,15 @@ export class Player {
   private viaHttps = false;
   private tsType: 'mpegts' | 'flv' = 'mpegts';
   private timer = 0;
+  private stall = 0;
+  private recording = false; // the MPEG-TS "stream" is a finite file, so its end is really the end
   private stats = 0;
 
   constructor(video: HTMLVideoElement) {
     this.video = video;
     video.addEventListener('playing', () => {
       if (!this.engine) return;
+      clearTimeout(this.stall);
       this.played = true;
       this.retries = 0;
       this.onStatus({ kind: 'playing' });
@@ -148,8 +156,14 @@ export class Player {
       if (!this.stats) this.stats = window.setInterval(() => this.emitInfo(), 3000);
     });
     video.addEventListener('waiting', () => {
-      if (this.engine && this.played) this.onStatus({ kind: 'loading', text: 'Buffering…' });
+      if (!this.engine || !this.played) return;
+      this.onStatus({ kind: 'loading', text: 'Buffering…' });
+      if (this.engine !== 'mpegts') return; // hls.js has its own timeouts; mpegts.js would wait forever
+      clearTimeout(this.stall);
+      this.stall = window.setTimeout(() => { if (!video.paused) this.fail('network'); }, STALL_MS);
     });
+    // Servers often close a live stream cleanly (a restart, a time limit), which isn't an error to mpegts.js.
+    video.addEventListener('ended', () => { if (this.engine === 'mpegts' && !this.recording) this.fail('network'); });
     video.addEventListener('resize', () => { if (this.engine) this.emitInfo(); });
     video.addEventListener('error', () => {
       if (this.engine !== 'native' || !video.getAttribute('src')) return;
@@ -313,6 +327,11 @@ export class Player {
       if (id !== this.session) return;
       this.fail(type === mpegts.ErrorTypes.NETWORK_ERROR ? 'network' : 'media', info?.code, this.refusal(info?.msg));
     });
+    p.on(mpegts.Events.LOADING_COMPLETE, () => {
+      if (id !== this.session) return;
+      const b = this.video.buffered;
+      this.recording = b.length > 0 && b.end(b.length - 1) - this.video.currentTime > RECORDING_AHEAD;
+    });
     p.on(mpegts.Events.MEDIA_INFO, () => { if (id === this.session) this.emitInfo(); });
     p.attachMediaElement(this.video);
     p.load();
@@ -398,6 +417,7 @@ export class Player {
 
   private teardown(): void {
     clearTimeout(this.timer);
+    clearTimeout(this.stall);
     clearInterval(this.stats);
     this.stats = 0;
     if (this.hls) { this.hls.destroy(); this.hls = null; }
@@ -408,6 +428,7 @@ export class Player {
     }
     this.engine = null;
     this.recovered = false;
+    this.recording = false;
     if (this.video.getAttribute('src')) {
       this.video.removeAttribute('src');
       this.video.load();

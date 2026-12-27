@@ -21,6 +21,8 @@ export interface PlaylistMeta {
    * the proxy treats its channels as internet content and refuses local addresses.
    */
   allowLocal?: boolean;
+  /** You set allowLocal yourself, so refreshing the playlist doesn't change it. */
+  localChosen?: boolean;
 }
 
 export interface Prefs {
@@ -95,14 +97,24 @@ export async function deletePlaylist(id: string): Promise<void> {
   for (const k of ['fav', 'recent', 'last']) localStorage.removeItem(`${PREFIX}${k}:${id}`);
 }
 
+const tabs = new BroadcastChannel('tuner');
+
+/**
+ * Empties the database rather than deleting it: another open tab blocks a delete, and every later
+ * open waits behind it. Then tells other tabs, which still hold the data and would save it again.
+ */
 export async function eraseAll(): Promise<void> {
-  if (dbp) (await dbp).close();
-  dbp = null;
-  await new Promise<void>((resolve) => {
-    const r = indexedDB.deleteDatabase(DB_NAME);
-    r.onsuccess = r.onerror = r.onblocked = () => resolve();
-  });
+  const t = (await db()).transaction(['meta', 'channels'], 'readwrite');
+  t.objectStore('meta').clear();
+  t.objectStore('channels').clear();
+  await done(t);
   for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX)) localStorage.removeItem(k);
+  tabs.postMessage('erased');
+}
+
+/** Runs when another tab erased everything. */
+export function onErased(fn: () => void): void {
+  tabs.addEventListener('message', (e) => { if (e.data === 'erased') fn(); });
 }
 
 export function getJSON<T>(key: string, fallback: T): T {

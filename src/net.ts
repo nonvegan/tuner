@@ -129,7 +129,7 @@ export function httpsVersion(raw: string): string | null {
 }
 
 /** What to tell someone whose http playlist or stream the browser blocked. */
-export const HTTP_HELP = 'To watch it, run Tuner with its proxy (npm run serve) and open http://localhost:8917.';
+export const HTTP_HELP = 'To watch it, run Tuner with its proxy (npm run serve) and open http://127.0.0.1:8917.';
 
 const concat = (a: Uint8Array, b: Uint8Array) => {
   const out = new Uint8Array(a.length + b.length);
@@ -139,7 +139,8 @@ const concat = (a: Uint8Array, b: Uint8Array) => {
 };
 
 /**
- * local: the proxy reports the playlist was served from this computer or the local network.
+ * local: the playlist was served from this computer or the local network. The proxy reports it from
+ * the IP it connected to; without the proxy, the address and where it redirected must both look local.
  * media: the address is a video/audio file or stream rather than a channel list. Only its first
  * few KB are downloaded, and text is empty.
  */
@@ -169,7 +170,7 @@ export async function fetchText(url: string, useProxy: boolean, onProgress?: (by
       ? `Access denied (HTTP ${res.status}). Check the URL or your login.`
       : `The server answered HTTP ${res.status}.`);
   }
-  const local = viaProxy && res.headers.get('x-tuner-scope') === 'local';
+  const local = viaProxy ? res.headers.get('x-tuner-scope') === 'local' : looksLocal(url) && looksLocal(res.url || url);
   if (!res.body) return { text: '', local, media: false };
 
   const reader = res.body.getReader();

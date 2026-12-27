@@ -85,6 +85,14 @@ test('parses 50k channels quickly', () => {
   assert.ok(ms < 1500, `took ${ms.toFixed(0)}ms`);
 });
 
+test('a crafted attribute line cannot freeze the parser', () => {
+  const t = performance.now();
+  const { channels } = parseM3U(`#EXTM3U\n#EXTINF:-1 ${'a'.repeat(1_000_000)} tvg-id="x" ${'b="'.repeat(100_000)},T\nhttp://x.test/a\n`);
+  const ms = performance.now() - t;
+  assert.equal(channels[0].tvgId, 'x');
+  assert.ok(ms < 1000, `took ${ms.toFixed(0)}ms`);
+});
+
 test('attribute names from the playlist cannot touch object prototypes', () => {
   const { channels } = parseM3U('#EXTM3U\n#EXTINF:-1 __proto__="x" constructor="y" tvg-name="Safe",\nhttp://x.test/a\n');
   assert.equal(channels[0].name, 'Safe');

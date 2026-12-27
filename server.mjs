@@ -17,8 +17,8 @@
 //  - http(s) GET only; no client cookies/credentials forwarded
 //  - destinations are checked on the *resolved* IP of every hop, including
 //    redirects: link-local (cloud metadata), multicast, reserved and
-//    "this network" addresses are always refused; this machine's loopback
-//    is refused too when the server is exposed
+//    "this network" addresses are always refused; this machine itself (loopback
+//    and its own LAN addresses) is refused too when the server is exposed
 //  - provenance: a URL that came from the public internet (a public playlist's
 //    channels, an HLS child URI or redirect served by a public host) may not
 //    reach this machine or the private network, so remote content can't drive
@@ -35,16 +35,22 @@ import dns from 'node:dns';
 import zlib from 'node:zlib';
 import { pipeline, Readable } from 'node:stream';
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
-import { createReadStream, statSync } from 'node:fs';
-import { join, normalize, relative, isAbsolute, extname, dirname } from 'node:path';
+import { createReadStream, realpathSync, statSync } from 'node:fs';
+import { join, relative, isAbsolute, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
+import { parseArgs } from 'node:util';
 
 export const DEFAULT_PORT = 8917;
 const DEFAULT_UA = process.env.TUNER_UA || 'VLC/3.0.21 LibVLC/3.0.21';
 const PLAYLIST_CAP = 8 * 1024 * 1024;
+// Every link in a playlist grows into a long signed URL, so a few KB of gzipped one-letter
+// lines could otherwise expand to gigabytes and take the server down.
+const MAX_LINKS = 100_000;
+const MAX_LINK_BYTES = 32 * 1024 * 1024;
 const HEADERS_TIMEOUT_MS = 15_000;
+const BODY_IDLE_MS = 30_000;
 const MAX_REDIRECTS = 5;
 
 export const CSP = [
@@ -126,7 +132,8 @@ const blockList = (v4, v6) => subnets(subnets(new BlockList(), 'ipv4', v4), 'ipv
 // Never proxied to. 169.254.0.0/16 holds the AWS/GCP/Azure/OCI metadata services.
 const BLOCKED = blockList(
   ['0.0.0.0/8', '169.254.0.0/16', '192.0.0.0/24', '224.0.0.0/4', '240.0.0.0/4', '100.100.100.200/32'],
-  ['::/128', 'fe80::/10', 'ff00::/8', 'fd00:ec2::254/128'],
+  // 2002::/16 (6to4) and 2001::/32 (Teredo) are retired tunnels that carry an IPv4 address inside.
+  ['::/128', 'fe80::/10', 'ff00::/8', 'fd00:ec2::254/128', '2002::/16', '2001::/32'],
 );
 const LOOPBACK = blockList(['127.0.0.0/8'], ['::1/128']);
 // Private-network destinations: fine for content the user trusts, refused for
@@ -137,20 +144,22 @@ const PRIVATE_NETS = blockList(
 );
 // This machine's own subnets count as private too, so its global IPv6
 // addresses (and LAN neighbours on them, like a router at prefix::1) aren't
-// mistaken for "public". Refreshed every few seconds as networks change.
-let onLinkCache = { at: 0, list: new BlockList() };
-function onLink() {
-  if (Date.now() - onLinkCache.at < 5000) return onLinkCache.list;
-  const list = new BlockList();
+// mistaken for "public". Its own addresses count as loopback: they reach the same
+// services, from the inside of any firewall. Refreshed every few seconds as networks change.
+let ownNets = { at: 0, onLink: new BlockList(), self: new BlockList() };
+function ownNetworks() {
+  if (Date.now() - ownNets.at < 5000) return ownNets;
+  const onLink = new BlockList(), self = new BlockList();
   for (const ifs of Object.values(networkInterfaces())) {
     for (const i of ifs ?? []) {
       if (i.internal || !i.cidr) continue;
-      const [addr, prefix] = i.cidr.split('/');
-      try { list.addSubnet(addr.replace(/%.*$/, ''), Number(prefix), i.family === 'IPv6' || i.family === 6 ? 'ipv6' : 'ipv4'); } catch { /* odd interface */ }
+      const [cidrAddr, prefix] = i.cidr.split('/');
+      const addr = cidrAddr.replace(/%.*$/, '');
+      const type = i.family === 'IPv6' || i.family === 6 ? 'ipv6' : 'ipv4';
+      try { onLink.addSubnet(addr, Number(prefix), type); self.addAddress(addr, type); } catch { /* odd interface */ }
     }
   }
-  onLinkCache = { at: Date.now(), list };
-  return list;
+  return (ownNets = { at: Date.now(), onLink, self });
 }
 // Clients allowed when the server is exposed beyond loopback.
 const PRIVATE = blockList(
@@ -180,13 +189,14 @@ export function classify(addr) {
   const c = canon(addr);
   if (!c) return 'blocked';
   if (BLOCKED.check(c.a, c.t)) return 'blocked';
-  if (LOOPBACK.check(c.a, c.t)) return 'loopback';
-  return PRIVATE_NETS.check(c.a, c.t) || onLink().check(c.a, c.t) ? 'private' : 'public';
+  const own = ownNetworks();
+  if (LOOPBACK.check(c.a, c.t) || own.self.check(c.a, c.t)) return 'loopback';
+  return PRIVATE_NETS.check(c.a, c.t) || own.onLink.check(c.a, c.t) ? 'private' : 'public';
 }
 
 /**
  * Why a destination is refused, or null if allowed.
- * exposed: server reachable from the LAN, so its own loopback is off limits.
+ * exposed: server reachable from the LAN, so this machine itself is off limits.
  * pub: the URL came from public-internet content, so only public addresses.
  */
 export function refusal(addr, { exposed = false, pub = false, kind = classify } = {}) {
@@ -232,17 +242,19 @@ function openUpstream(url, headers, { exposed, pub, signal, agents, kind }, hops
     if (why) return reject(blocked(host, why));
     const proto = url.protocol === 'https:' ? 'https' : 'http';
     const mod = proto === 'https' ? https : http;
-    let timer;
+    let timer, answered = false;
     // Separate keep-alive pools per policy: a pooled socket skips DNS, so one
     // opened for trusted content must never be reused for public content.
     const agent = agents[pub ? 'pub' : 'trusted'][proto];
     const req = mod.request(url, { method: 'GET', headers, signal, agent, lookup: guardedLookup(policy) }, (res) => {
       clearTimeout(timer);
+      answered = true;
       const remote = res.socket?.remoteAddress;
       const nextPub = pub || !remote || kind(remote) === 'public';
       const loc = res.headers.location;
       if (res.statusCode >= 300 && res.statusCode < 400 && res.statusCode !== 304 && loc) {
-        res.resume();
+        // Finish a small body to keep the connection reusable; don't download an endless one.
+        if (Number(res.headers['content-length']) <= 65536) res.resume(); else res.destroy();
         const next = httpUrl(loc, url);
         if (!next || hops >= MAX_REDIRECTS) return reject(Object.assign(new Error('bad redirect'), { code: 'EREDIRECT' }));
         return openUpstream(next, headers, { exposed, pub: nextPub, signal, agents, kind }, hops + 1).then(resolve, reject);
@@ -253,6 +265,8 @@ function openUpstream(url, headers, { exposed, pub, signal, agents, kind }, hops
     });
     timer = setTimeout(() => req.destroy(Object.assign(new Error('upstream timeout'), { code: 'ETIMEDOUT' })), HEADERS_TIMEOUT_MS);
     req.on('error', (e) => { clearTimeout(timer); reject(e); });
+    // Closed without a response or an 'error' event, e.g. after a 101 upgrade.
+    req.on('close', () => { clearTimeout(timer); if (!answered) reject(new Error('connection closed')); });
     req.end();
   });
 }
@@ -312,23 +326,33 @@ function send(res, status, body, type = 'text/plain; charset=utf-8', reason = un
 // (asset lists of further URLs). Tuner doesn't use them, so they're dropped.
 const DROP_TAG = /^#EXT-X-(?:CONTENT-STEERING\b|DATERANGE:.*\bX-ASSET-(?:URI|LIST)=)/i;
 
-/** Rewrite every URI in an HLS playlist so segments/keys/variants also go through the proxy. */
+/**
+ * Rewrite every URI in an HLS playlist so segments/keys/variants also go through the proxy.
+ * Throws if the result would be unreasonably large (see MAX_LINKS).
+ */
 export function rewritePlaylist(text, baseUrl, proxify) {
+  let links = 0, bytes = 0;
+  const link = (u) => {
+    const p = ++links > MAX_LINKS ? null : proxify(u, baseUrl);
+    if (links > MAX_LINKS || (bytes += p?.length ?? 0) > MAX_LINK_BYTES) throw new Error('playlist too large');
+    return p;
+  };
   return text.split(/\r?\n/).flatMap((line) => {
     const t = line.trim();
     if (!t) return [line];
     if (t.startsWith('#')) {
       if (DROP_TAG.test(t)) return [];
-      return [line.replace(/URI="([^"]+)"/g, (m, u) => `URI="${proxify(u, baseUrl) ?? u}"`)];
+      return [line.replace(/URI="([^"]+)"/g, (m, u) => `URI="${link(u) ?? u}"`)];
     }
-    return [proxify(t, baseUrl) ?? line];
+    return [link(t) ?? line];
   }).join('\n');
 }
 
 /* ---------------- App ---------------- */
 
-// kind (address classifier) is injectable so tests can stand a loopback address in for "the internet".
-export function createApp({ distDir, exposed = false, token = randomBytes(24).toString('base64url'), kind = classify } = {}) {
+// kind (address classifier) is injectable so tests can stand a loopback address in for "the internet",
+// and idleMs so they don't have to wait for a real timeout.
+export function createApp({ distDir, exposed = false, token = randomBytes(24).toString('base64url'), kind = classify, idleMs = BODY_IDLE_MS } = {}) {
   const tokenBuf = Buffer.from(token);
   const tokenOk = (t) => {
     const b = Buffer.from(String(t ?? ''));
@@ -370,7 +394,10 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
 
     const headers = { 'user-agent': uaParam || DEFAULT_UA, accept: '*/*', 'accept-encoding': 'gzip, deflate, br' };
     const range = req.headers.range;
-    if (typeof range === 'string' && range.length < 200) headers.range = range;
+    if (typeof range === 'string' && range.length < 200) {
+      headers.range = range;
+      headers['accept-encoding'] = 'identity'; // part of a compressed body can't be decompressed
+    }
     if (ref) headers.referer = ref;
 
     const ac = new AbortController();
@@ -391,10 +418,20 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
     if (!dec) { up.destroy(); return send(res, 502, 'unsupported content-encoding'); }
     // One iterator for the whole body: peek at the first chunk, then either buffer or stream the rest.
     const it = dec.body[Symbol.asyncIterator]();
-    let first;
+    // Drops an upstream that goes silent, so the player can reconnect. Only runs while the
+    // player wants data: a paused one doesn't pull.
+    const pull = () => {
+      const idle = setTimeout(() => ac.abort(), idleMs);
+      return it.next().finally(() => clearTimeout(idle));
+    };
+    let first = null;
     try {
-      const r = await it.next();
-      first = r.done ? null : r.value;
+      // Some servers flush a few bytes at a time, so wait for enough to recognise a playlist.
+      while (first === null || first.length < 64) {
+        const r = await pull();
+        if (r.done) break;
+        first = first ? Buffer.concat([first, r.value]) : r.value;
+      }
     } catch { return send(res, 502, 'upstream error'); }
     const isPlaylist = !raw && first !== null && /^﻿?\s*#EXTM3U/.test(first.subarray(0, 64).toString('utf8'));
 
@@ -402,7 +439,7 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
       const chunks = [first];
       let size = first.length;
       try {
-        for (let r = await it.next(); !r.done; r = await it.next()) {
+        for (let r = await pull(); !r.done; r = await pull()) {
           size += r.value.length;
           if (size > PLAYLIST_CAP) { ac.abort(); return send(res, 502, 'playlist too large'); }
           chunks.push(r.value);
@@ -413,7 +450,8 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
         const abs = httpUrl(u, base);
         return abs ? proxyPath(token, { url: abs.href, ua: p.ua, ref: p.ref, pub: up.pub ? '1' : '' }) : null;
       };
-      const body = rewritePlaylist(Buffer.concat(chunks).toString('utf8'), up.finalUrl, proxify);
+      let body;
+      try { body = rewritePlaylist(Buffer.concat(chunks).toString('utf8'), up.finalUrl, proxify); } catch { return send(res, 502, 'playlist too large'); }
       if (res.destroyed) return;
       res.writeHead(up.statusCode, { ...PROXY_HEADERS, ...scope, 'content-type': 'application/vnd.apple.mpegurl' });
       return res.end(body);
@@ -429,7 +467,7 @@ export function createApp({ distDir, exposed = false, token = randomBytes(24).to
     async function* rest() {
       try {
         yield first;
-        for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
+        for (let r = await pull(); !r.done; r = await pull()) yield r.value;
       } finally {
         await it.return?.();
       }
@@ -503,22 +541,26 @@ export const isLoopbackHost = (host) => {
   return host === 'localhost' || (!!c && LOOPBACK.check(c.a, c.t));
 };
 
-// CLI
-if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv[1])) {
-  const arg = (name, def) => {
-    const i = process.argv.indexOf(`--${name}`);
-    return i > -1 ? process.argv[i + 1] : def;
-  };
-  const host = arg('host', process.env.HOST || '127.0.0.1');
-  const port = Number(arg('port', process.env.PORT || DEFAULT_PORT));
+// CLI. Compares real paths, so it also starts from a symlinked folder (like /tmp on macOS).
+const realPath = (p) => { try { return realpathSync(p); } catch { return null; } };
+if (process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url))) {
+  const fail = (msg) => { console.error(msg); process.exit(1); };
+  const str = { type: 'string' };
+  let args = {};
+  try { args = parseArgs({ options: { host: str, port: str } }).values; } catch (e) { fail(e.message); }
+  const host = args.host ?? (process.env.HOST || '127.0.0.1');
+  const port = Number(args.port ?? (process.env.PORT || DEFAULT_PORT));
+  if (!Number.isInteger(port) || port < 0 || port > 65535) fail('The port must be a number from 0 to 65535.');
   const exposed = !isLoopbackHost(host);
   const distDir = join(dirname(fileURLToPath(import.meta.url)), 'dist');
   const app = createApp({ distDir, exposed });
-  http.createServer((req, res) => app.handle(req, res)).listen(port, host, () => {
+  const server = http.createServer((req, res) => app.handle(req, res));
+  server.on('error', (e) => fail(e.code === 'EADDRINUSE' ? `Port ${port} is already in use. Is Tuner already running? Otherwise pick another with --port.` : e.message));
+  server.listen(port, host, () => {
     console.log(`Tuner running at http://${host.includes(':') ? `[${host}]` : host}:${port}`);
     if (exposed) {
       console.warn('Exposed beyond localhost: devices on your private network can use the player and its proxy.');
-      console.warn("Public-internet clients are refused, and the proxy won't reach this machine's localhost services.");
+      console.warn("Public-internet clients are refused, and the proxy won't reach services on this machine.");
     }
   });
 }

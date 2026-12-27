@@ -99,7 +99,9 @@ function parseExtinf(line: string): { attrs: Record<string, string>; title: stri
   const head = comma === -1 ? body : body.slice(0, comma);
   const title = comma === -1 ? '' : body.slice(comma + 1);
   const attrs: Record<string, string> = Object.create(null); // keys come from the playlist
-  for (const m of head.matchAll(/([A-Za-z0-9_-]+)="([^"]*)"/g)) attrs[m[1].toLowerCase()] = m[2];
+  // The value is optional in the pattern so that a word without one is stepped over whole. Retrying
+  // from each of its letters takes quadratic time, and a crafted line could freeze the page.
+  for (const m of head.matchAll(/([A-Za-z0-9_-]+)(?:="([^"]*)")?/g)) if (m[2] !== undefined) attrs[m[1].toLowerCase()] = m[2];
   return { attrs, title };
 }
 

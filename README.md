@@ -74,8 +74,8 @@ HOST=0.0.0.0 npm run serve
 
 Then open `http://<this computer's IP>:8917` on the other device. In this mode the server only answers devices on
 private networks (your home network, Tailscale and other VPN ranges), and it refuses to reach this computer's own
-local services. Don't put it behind a public reverse proxy: every request would then look like it came from this
-computer.
+services, whether by `localhost` or by its network address. Don't put it behind a public reverse proxy: every
+request would then look like it came from this computer.
 
 Server options: `--port 8917` and `--host 127.0.0.1` (or `PORT` and `HOST`), and `TUNER_UA` to change the default
 User-Agent sent to providers.
@@ -133,7 +133,7 @@ Playlists come from strangers on the internet, so Tuner treats everything in the
 - Fetches `http(s)` with `GET` only. Your cookies and login headers are never forwarded.
 - Checks where it connects on the **resolved IP of every hop, including redirects**. It never connects to link-local
   addresses (where cloud metadata and credential services live), multicast, or reserved ranges, and IPv4 hidden
-  inside IPv6 is unwrapped first. When reachable from other devices, it also refuses this computer's own loopback.
+  inside IPv6 is unwrapped first. When reachable from other devices, it also refuses this computer's own addresses.
 - Keeps internet content away from your network. Channels of a playlist that came from the internet, and every
   address or redirect served by an internet host, may only reach public addresses. So a stream can't steer the proxy
   at local services such as dev tools, admin panels or your router. Playlists served from your own network
@@ -143,6 +143,7 @@ Playlists come from strangers on the internet, so Tuner treats everything in the
   plain-text types pass through, and only as the bare type. Anything else, including HTML, SVG, JS, CSS and
   comma-joined types like `video/mp4, text/javascript`, becomes `application/octet-stream`, so a malicious provider
   can't run script on Tuner's origin.
+- Limits what a stream can cost it: playlist size and links are capped, and a server that goes silent is dropped.
 - Never logs addresses, because IPTV addresses often contain logins.
 
 Found a security problem? Please report it privately, as described in [SECURITY.md](SECURITY.md).

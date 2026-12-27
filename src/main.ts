@@ -638,7 +638,9 @@ async function refreshPlaylist(p: PlaylistMeta, btn: HTMLElement): Promise<void>
     const { text, local, media } = await fetchText(u, prefs.proxy);
     const { channels } = media && p.source.kind === 'url' ? singleStream(u) : parseM3U(text, u);
     if (!channels.length) throw new Error('The refreshed playlist is empty.');
-    const meta: PlaylistMeta = { ...p, count: channels.length, updatedAt: Date.now(), allowLocal: p.allowLocal || local };
+    const now = S.playlists.find((x) => x.id === p.id); // it may have changed, or been deleted, while loading
+    if (!now) return;
+    const meta: PlaylistMeta = { ...now, count: channels.length, updatedAt: Date.now(), allowLocal: now.localChosen ? now.allowLocal : now.allowLocal || local };
     await store.savePlaylist(meta, channels);
     S.playlists = S.playlists.map((x) => (x.id === p.id ? meta : x));
     if (S.active?.id === p.id) await activate(p.id);
@@ -683,7 +685,7 @@ function armed(btn: HTMLElement, action: () => void): void {
 }
 
 async function setAllowLocal(p: PlaylistMeta, on: boolean): Promise<void> {
-  const meta: PlaylistMeta = { ...p, allowLocal: on };
+  const meta: PlaylistMeta = { ...p, allowLocal: on, localChosen: true };
   await store.saveMeta(meta);
   S.playlists = S.playlists.map((x) => (x.id === p.id ? meta : x));
   if (S.active?.id === p.id) await activate(p.id); // reloads logos under the new rule
@@ -861,8 +863,9 @@ el.prefProxy.addEventListener('change', () => {
 });
 el.eraseAll.addEventListener('click', () => armed(el.eraseAll, () => {
   player.stop();
-  void store.eraseAll().then(() => location.reload());
+  store.eraseAll().then(() => location.reload(), () => toast("Couldn't erase the data. Try clearing this site's data in your browser.", 'err'));
 }));
+store.onErased(() => location.reload());
 for (const d of [el.settings, el.help]) {
   d.addEventListener('click', (e) => {
     if (e.target === d || (e.target as Element).closest('[data-close]')) d.close();

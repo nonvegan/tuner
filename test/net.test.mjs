@@ -71,6 +71,17 @@ test('fetchText decodes text split across chunks, in UTF-8 and UTF-16', async ()
   assert.equal(r.media, false);
 });
 
+test('without the proxy, a playlist from a local address is local unless it redirected elsewhere', async () => {
+  const from = async (url, finalUrl = '') => {
+    globalThis.fetch = async () => Object.defineProperty(new Response('#EXTM3U\n'), 'url', { value: finalUrl });
+    return (await fetchText(url, false)).local;
+  };
+  assert.equal(await from('http://192.168.1.5:9981/playlist', 'http://192.168.1.5:9981/playlist'), true);
+  assert.equal(await from('http://192.168.1.5:9981/playlist', 'https://cdn.example.com/list.m3u'), false);
+  assert.equal(await from('https://cdn.example.com/list.m3u', 'http://192.168.1.5/list.m3u'), false);
+  assert.equal(await from('https://cdn.example.com/list.m3u'), false);
+});
+
 test('httpsVersion only offers an https twin on the default port', () => {
   assert.equal(httpsVersion('http://cdn.test/live/a.m3u8?t=1'), 'https://cdn.test/live/a.m3u8?t=1');
   assert.equal(httpsVersion('http://cdn.test:80/a.ts'), 'https://cdn.test/a.ts');

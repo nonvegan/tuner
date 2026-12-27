@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import zlib from 'node:zlib';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createApp, rewritePlaylist, classify, clientAllowed, destinationAllowed, refusal, safeType, proxyPath } from '../server.mjs';
 
 let upstream, server, app, U, P;
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
+const ownAddress = Object.values(networkInterfaces()).flat().find((i) => !i.internal && (i.family === 'IPv4' || i.family === 4))?.address;
 const LIST = '#EXTM3U\n' + Array.from({ length: 500 }, (_, i) => `#EXTINF:-1,Ch ${i}\nhttp://x.test/${i}.ts`).join('\n');
 
 before(async () => {
@@ -243,6 +246,25 @@ test("exposed mode refuses this machine's loopback, including via DNS names", as
   } finally { s.close(); }
 });
 
+test("exposed mode refuses this machine's own network addresses too", { skip: !ownAddress && 'no network' }, async () => {
+  assert.equal(classify(ownAddress), 'loopback');
+  assert.equal(destinationAllowed(ownAddress), true, 'fine when only this machine can use the proxy');
+  assert.equal(refusal(ownAddress, { pub: true }), 'local');
+  const exposed = createApp({ exposed: true });
+  const s = http.createServer((req, res) => exposed.handle(req, res, { staticFiles: false }));
+  const service = http.createServer((req, res) => res.end('private'));
+  const port = await listen(s);
+  const own = await new Promise((r) => service.listen(0, ownAddress, () => r(service.address().port)));
+  try {
+    assert.equal((await fetch(pxFor(port, exposed.token)(`http://${ownAddress}:${own}/`))).status, 403);
+  } finally { s.close(); service.close(); }
+});
+
+test('IPv6 tunnel addresses that carry an IPv4 address are refused', () => {
+  for (const a of ['2002:7f00:1::', '2002:c0a8:101::1', '2001:0:1::']) assert.equal(classify(a), 'blocked', a);
+  assert.equal(classify('2001:4860::8888'), 'public');
+});
+
 /* ---------- content handling ---------- */
 
 test('rewrites HLS playlists so every URI goes through the proxy', async () => {
@@ -331,6 +353,119 @@ test('client disconnect mid-stream tears down the upstream', async () => {
 });
 
 /* ---------- robustness ---------- */
+
+/** Runs fn against a one-off upstream and a proxy in front of it. */
+async function withUpstream(handler, fn, opts = {}) {
+  const u = http.createServer(handler);
+  const a = createApp(opts);
+  const s = http.createServer((req, res) => a.handle(req, res, { staticFiles: false }));
+  const [uport, port] = [await listen(u), await listen(s)];
+  try {
+    return await fn((path) => pxFor(port, a.token)(`http://127.0.0.1:${uport}${path}`));
+  } finally { for (const x of [u, s]) { x.close(); x.closeAllConnections(); } }
+}
+
+test('a tiny playlist cannot expand into gigabytes of signed links', async () => {
+  const bomb = zlib.gzipSync('#EXTM3U\n' + 'a\n'.repeat(4_000_000)); // under 8 KB on the wire
+  await withUpstream((req, res) => { res.writeHead(200, { 'content-encoding': 'gzip' }); res.end(bomb); }, async (p) => {
+    const r = await fetch(p(`/${'x'.repeat(3000)}/a.m3u8`));
+    assert.equal(r.status, 502);
+    assert.equal(await r.text(), 'playlist too large');
+  });
+  const long = (u) => `/proxy?url=${'x'.repeat(8000)}${u}`;
+  assert.throws(() => rewritePlaylist('URI="a",'.repeat(10_000).replace(/^/, '#EXT-X-KEY:'), 'http://a.test/', long), /too large/, 'many links on one line');
+  assert.throws(() => rewritePlaylist('x:\n'.repeat(100_001), 'http://a.test/', () => null), /too large/, 'links that are left alone still count');
+  const day = rewritePlaylist('#EXTINF:2,\nseg.ts\n'.repeat(43_200), 'http://a.test/', (u) => `/proxy?url=${'x'.repeat(300)}${u}`);
+  assert.equal(day.match(/proxy/g).length, 43_200, 'a full day of 2-second segments is fine');
+});
+
+test('a playlist that arrives a few bytes at a time is still recognised', async () => {
+  await withUpstream((req, res) => { res.write('#EX'); setTimeout(() => res.end('TM3U\n#EXTINF:4,\nseg0.ts\n'), 30); }, async (p) => {
+    assert.match(await (await fetch(p('/a.m3u8'))).text(), /^\/proxy\?url=.*seg0\.ts/m);
+  });
+  await withUpstream((req, res) => res.end('tiny'), async (p) => assert.equal(await (await fetch(p('/k.bin'))).text(), 'tiny'));
+});
+
+test('an upstream that goes silent is dropped, before or during the body', async () => {
+  await withUpstream((req, res) => { res.writeHead(200); if (req.url === '/mid') res.write(Buffer.alloc(1880, 0x47)); else res.flushHeaders(); }, async (p) => {
+    assert.equal((await fetch(p('/start'))).status, 502);
+    const r = await fetch(p('/mid'));
+    assert.equal(r.status, 200);
+    await assert.rejects(r.arrayBuffer());
+  }, { idleMs: 150 });
+});
+
+test('a viewer who pauses for longer than the silence limit keeps the stream', async () => {
+  const size = 24 * 1024 * 1024; // more than the sockets and streams in between can buffer
+  await withUpstream((req, res) => res.end(Buffer.alloc(size, 0x47)), (p) => new Promise((resolve, reject) => {
+    http.get(p('/live.ts'), (res) => {
+      let n = 0;
+      res.once('data', (c) => { n += c.length; res.pause(); setTimeout(() => { res.on('data', (d) => (n += d.length)); res.resume(); }, 500); });
+      res.on('end', () => (n === size ? resolve() : reject(new Error(`got ${n} bytes`))));
+      res.on('error', reject);
+    }).on('error', reject);
+  }), { idleMs: 150 });
+});
+
+test("a redirect's endless body is not downloaded", async () => {
+  let closed;
+  const dropped = new Promise((r) => (closed = r));
+  await withUpstream((req, res) => {
+    if (req.url === '/next') { res.writeHead(200, { 'content-type': 'video/mp2t' }); res.write(Buffer.alloc(188, 0x47)); return; }
+    res.writeHead(302, { location: '/next' });
+    const t = setInterval(() => res.write(Buffer.alloc(65536)), 5);
+    res.on('close', () => { clearInterval(t); closed('dropped'); });
+  }, async (p) => {
+    const r = await fetch(p('/start'));
+    assert.equal(await Promise.race([dropped, new Promise((done) => setTimeout(done, 1500, 'still downloading'))]), 'dropped');
+    assert.equal(r.status, 200); // used after the wait: an unreferenced response is garbage-collected, which cancels it
+    await r.body.cancel();
+  });
+});
+
+test('a protocol upgrade from upstream is an error, not a hang', async () => {
+  const s = net.createServer((c) => { c.on('error', () => {}); c.once('data', () => c.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n')); });
+  const port = await listen(s);
+  try {
+    assert.equal((await fetch(px(`http://127.0.0.1:${port}/`), { signal: AbortSignal.timeout(3000) })).status, 502);
+  } finally { s.close(); }
+});
+
+test('ranges are requested uncompressed, since part of a gzip body is useless', async () => {
+  const enc = async (headers) => JSON.parse(await (await fetch(px(up('/echo')), { headers })).text())['accept-encoding'];
+  assert.equal(await enc({ range: 'bytes=0-' }), 'identity');
+  assert.match(await enc({}), /gzip/);
+});
+
+/** Starts server.mjs as a user would and returns the first line it prints, or its error. */
+const start = (file, args, env = {}) => new Promise((resolve) => {
+  const p = spawn(process.execPath, [file, ...args], { env: { ...process.env, HOST: '', PORT: '', ...env } });
+  let out = '';
+  for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { out += d; if (s === p.stdout) p.kill(); });
+  p.on('close', (code) => resolve({ out: out.trim(), code }));
+});
+const SERVER = fileURLToPath(new URL('../server.mjs', import.meta.url));
+
+test('the command line: symlinked folders, --name=value, and clear errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tuner-link-'));
+  const link = join(dir, 'app');
+  symlinkSync(join(SERVER, '..'), link, 'junction');
+  try {
+    const [linked, equals, busy, typo, port] = await Promise.all([
+      start(join(link, 'server.mjs'), ['--port', '0']),
+      start(SERVER, ['--port=0', '--host=127.0.0.1'], { HOST: '0.0.0.0' }),
+      start(SERVER, ['--port', String(P)]),
+      start(SERVER, ['--hots', '127.0.0.1']),
+      start(SERVER, ['--port', 'abc']),
+    ]);
+    assert.match(linked.out, /^Tuner running at/);
+    assert.match(equals.out, /^Tuner running at http:\/\/127\.0\.0\.1:0$/, '--host= wins over HOST');
+    assert.match(busy.out, /^Port \d+ is already in use/);
+    assert.match(typo.out, /--hots/);
+    assert.match(port.out, /^The port must be a number/);
+    assert.deepEqual([busy.code, typo.code, port.code], [1, 1, 1]);
+  } finally { rmSync(dir, { recursive: true }); }
+});
 
 test('malformed requests and header injection attempts do not crash the server', async () => {
   const line = await new Promise((resolve) => {
